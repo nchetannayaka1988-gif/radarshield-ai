@@ -1,0 +1,26 @@
+{
+  "model_architecture": "RadarShieldCNN",
+  "parameter_count": 48756,
+  "pth_file_size_mb": 0.1969,
+  "onnx_file_size_mb": 0.1883,
+  "onnx_opset_version": 17,
+  "parity_verified": true,
+  "max_abs_diff": 3.815e-06,
+  "num_warmup": 25,
+  "num_runs": 200,
+  "onnx_cpu_latency_ms": {
+    "mean": 0.5141,
+    "median_p50": 0.4759,
+    "p95": 0.6215,
+    "p99": 1.8829,
+    "min": 0.4246,
+    "max": 2.91,
+    "throughput_fps": 1945.06
+  },
+  "pytorch_cpu_latency_ms": {
+    "mean": 2.5752,
+    "median_p50": 2.0486,
+    "p95": 5.4775,
+    "throughput_fps": 388.33
+  }
+}

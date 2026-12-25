@@ -1,0 +1,273 @@
+{
+  "seed": 42,
+  "device": "cpu",
+  "training_time_sec": 106.69,
+  "dataset": {
+    "total_samples": 2400,
+    "samples_per_class": 600,
+    "train_samples": 1680,
+    "val_samples": 360,
+    "test_samples": 360,
+    "snr_range_db": [
+      -10.0,
+      20.0
+    ]
+  },
+  "model": {
+    "architecture": "RadarShieldCNN",
+    "total_parameters": 48756,
+    "input_shape": [
+      1,
+      128,
+      64
+    ],
+    "epochs": 18,
+    "best_val_accuracy": 0.98056
+  },
+  "test_metrics": {
+    "overall_accuracy": 0.96944,
+    "accuracy_snr_ge_0db": 1.0,
+    "test_samples_snr_ge_0db": 227,
+    "per_class": {
+      "Drone": {
+        "precision": 1.0,
+        "recall": 0.967,
+        "f1_score": 0.9832,
+        "support": 91
+      },
+      "Fast Aircraft": {
+        "precision": 0.9677,
+        "recall": 1.0,
+        "f1_score": 0.9836,
+        "support": 90
+      },
+      "Barrage Noise Jamming": {
+        "precision": 0.9457,
+        "recall": 0.9667,
+        "f1_score": 0.956,
+        "support": 90
+      },
+      "Sweep/Deception Jamming": {
+        "precision": 0.9655,
+        "recall": 0.9438,
+        "f1_score": 0.9545,
+        "support": 89
+      }
+    },
+    "macro_avg": {
+      "precision": 0.9697,
+      "recall": 0.9694,
+      "f1_score": 0.9694
+    },
+    "confusion_matrix": [
+      [
+        88,
+        3,
+        0,
+        0
+      ],
+      [
+        0,
+        90,
+        0,
+        0
+      ],
+      [
+        0,
+        0,
+        87,
+        3
+      ],
+      [
+        0,
+        0,
+        5,
+        84
+      ]
+    ],
+    "snr_bins_db": [
+      -10,
+      -5,
+      0,
+      5,
+      10,
+      15,
+      20
+    ],
+    "accuracy_by_snr": [
+      0.8654,
+      0.9231,
+      1.0,
+      1.0,
+      1.0,
+      1.0,
+      1.0
+    ],
+    "per_class_accuracy_by_snr": {
+      "Drone": [
+        0.9231,
+        0.8462,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "Fast Aircraft": [
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "Barrage Noise Jamming": [
+        0.8462,
+        0.9231,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ],
+      "Sweep/Deception Jamming": [
+        0.6923,
+        0.9231,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0
+      ]
+    }
+  },
+  "history": [
+    {
+      "epoch": 1,
+      "train_loss": 0.75564,
+      "train_acc": 0.78571,
+      "val_loss": 1.15064,
+      "val_acc": 0.61111
+    },
+    {
+      "epoch": 2,
+      "train_loss": 0.30546,
+      "train_acc": 0.89702,
+      "val_loss": 1.23175,
+      "val_acc": 0.55556
+    },
+    {
+      "epoch": 3,
+      "train_loss": 0.23522,
+      "train_acc": 0.91607,
+      "val_loss": 0.17267,
+      "val_acc": 0.91944
+    },
+    {
+      "epoch": 4,
+      "train_loss": 0.16326,
+      "train_acc": 0.94226,
+      "val_loss": 0.17223,
+      "val_acc": 0.93889
+    },
+    {
+      "epoch": 5,
+      "train_loss": 0.13612,
+      "train_acc": 0.95179,
+      "val_loss": 0.2972,
+      "val_acc": 0.85833
+    },
+    {
+      "epoch": 6,
+      "train_loss": 0.13397,
+      "train_acc": 0.94583,
+      "val_loss": 0.15494,
+      "val_acc": 0.94722
+    },
+    {
+      "epoch": 7,
+      "train_loss": 0.09112,
+      "train_acc": 0.96726,
+      "val_loss": 3.26353,
+      "val_acc": 0.61944
+    },
+    {
+      "epoch": 8,
+      "train_loss": 0.11183,
+      "train_acc": 0.95952,
+      "val_loss": 0.14689,
+      "val_acc": 0.93333
+    },
+    {
+      "epoch": 9,
+      "train_loss": 0.07631,
+      "train_acc": 0.9756,
+      "val_loss": 0.23326,
+      "val_acc": 0.88056
+    },
+    {
+      "epoch": 10,
+      "train_loss": 0.07507,
+      "train_acc": 0.97024,
+      "val_loss": 0.12354,
+      "val_acc": 0.93889
+    },
+    {
+      "epoch": 11,
+      "train_loss": 0.06901,
+      "train_acc": 0.975,
+      "val_loss": 0.07959,
+      "val_acc": 0.96944
+    },
+    {
+      "epoch": 12,
+      "train_loss": 0.05193,
+      "train_acc": 0.98214,
+      "val_loss": 0.07687,
+      "val_acc": 0.96944
+    },
+    {
+      "epoch": 13,
+      "train_loss": 0.04374,
+      "train_acc": 0.98631,
+      "val_loss": 0.18836,
+      "val_acc": 0.91111
+    },
+    {
+      "epoch": 14,
+      "train_loss": 0.03277,
+      "train_acc": 0.98988,
+      "val_loss": 0.06248,
+      "val_acc": 0.98056
+    },
+    {
+      "epoch": 15,
+      "train_loss": 0.02038,
+      "train_acc": 0.99702,
+      "val_loss": 0.05992,
+      "val_acc": 0.98056
+    },
+    {
+      "epoch": 16,
+      "train_loss": 0.02229,
+      "train_acc": 0.99345,
+      "val_loss": 0.06758,
+      "val_acc": 0.97222
+    },
+    {
+      "epoch": 17,
+      "train_loss": 0.01816,
+      "train_acc": 0.99762,
+      "val_loss": 0.06008,
+      "val_acc": 0.97778
+    },
+    {
+      "epoch": 18,
+      "train_loss": 0.02328,
+      "train_acc": 0.99405,
+      "val_loss": 0.05871,
+      "val_acc": 0.97778
+    }
+  ]
+}

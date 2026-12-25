@@ -1,14 +1,16 @@
-"""RadarShield AI — Interactive Defence-Grade Radar Micro-Doppler & EW Telemetry Workbench."""
+"""RadarShield AI v2.0 — Virtual Live Radar Console & EW Telemetry Workbench."""
 
 from __future__ import annotations
 
 import json
+import sys
 import time
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 
 import matplotlib
 matplotlib.use("Agg")
+from matplotlib.patches import Wedge
 import matplotlib.pyplot as plt
 import numpy as np
 import onnxruntime as ort
@@ -16,7 +18,16 @@ import pandas as pd
 import streamlit as st
 import torch
 
-from src.model import RadarShieldCNN, count_parameters
+BASE_DIR = Path(__file__).resolve().parent
+if str(BASE_DIR) not in sys.path:
+    sys.path.insert(0, str(BASE_DIR))
+
+from src.model import RadarShieldCNN
+from src.parameter_estimator import (
+    RADAR_BANDS,
+    RadarTelemetry,
+    estimate_radar_parameters,
+)
 from src.signal_generator import (
     CLASS_NAMES,
     SEED,
@@ -24,9 +35,7 @@ from src.signal_generator import (
     generate_signal,
     velocity_to_doppler,
 )
-from src.spectrogram import iq_to_spectrogram_with_axes
 
-BASE_DIR = Path(__file__).resolve().parent
 OUTPUTS_DIR = BASE_DIR / "outputs"
 WEIGHTS_PATH = OUTPUTS_DIR / "radarshield_cnn.pth"
 ONNX_PATH = OUTPUTS_DIR / "radarshield_cnn.onnx"
@@ -36,7 +45,7 @@ CM_PNG_PATH = OUTPUTS_DIR / "confusion_matrix.png"
 SNR_PNG_PATH = OUTPUTS_DIR / "accuracy_vs_snr.png"
 
 st.set_page_config(
-    page_title="RadarShield AI | EW & Micro-Doppler Telemetry",
+    page_title="RadarShield AI v2.0 | Live Radar & EW Console",
     page_icon="📡",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -58,55 +67,61 @@ CUSTOM_CSS = """
         border-left: 4px solid #38BDF8;
         border-radius: 8px;
         padding: 14px 20px;
-        margin-bottom: 14px;
+        margin-bottom: 12px;
     }
     .hud-title {
         font-family: 'Courier New', monospace;
-        font-size: 1.45rem;
+        font-size: 1.42rem;
         font-weight: 700;
         color: #38BDF8;
         letter-spacing: 0.05em;
         margin: 0;
     }
     .hud-subtitle {
-        font-size: 0.88rem;
+        font-size: 0.86rem;
         color: #94A3B8;
         margin: 4px 0 0 0;
     }
     .telemetry-card {
         background-color: #0D1522;
         border: 1px solid #1E293B;
+        border-top: 2px solid #1E3A5F;
         border-radius: 8px;
         padding: 12px 14px;
         margin-bottom: 10px;
+        min-height: 92px;
     }
     .telemetry-label {
         font-family: 'Courier New', monospace;
-        font-size: 0.72rem;
+        font-size: 0.70rem;
         color: #64748B;
         text-transform: uppercase;
         letter-spacing: 0.08em;
     }
     .telemetry-value {
         font-family: 'Courier New', monospace;
-        font-size: 1.25rem;
+        font-size: 1.15rem;
         font-weight: 700;
         color: #F8FAFC;
-        margin-top: 2px;
+        margin-top: 4px;
+    }
+    .telemetry-sub {
+        font-family: 'Courier New', monospace;
+        font-size: 0.76rem;
+        color: #94A3B8;
+        margin-top: 4px;
     }
     .status-match {
         color: #22C55E;
         font-weight: 700;
-        font-family: 'Courier New', monospace;
     }
     .status-mismatch {
         color: #EF4444;
         font-weight: 700;
-        font-family: 'Courier New', monospace;
     }
     .panel-header {
         font-family: 'Courier New', monospace;
-        font-size: 0.9rem;
+        font-size: 0.85rem;
         font-weight: 700;
         color: #38BDF8;
         letter-spacing: 0.04em;
@@ -134,39 +149,159 @@ def load_pytorch_model() -> Tuple[Optional[RadarShieldCNN], Optional[str]]:
 def load_onnx_session() -> Tuple[Optional[ort.InferenceSession], Optional[str]]:
     if not ONNX_PATH.exists():
         return None, f"ONNX model not found at {ONNX_PATH}"
-    sess = ort.InferenceSession(str(ONNX_PATH), providers=["CPUExecutionProvider"])
+    sess_opts = ort.SessionOptions()
+    sess_opts.intra_op_num_threads = 1
+    sess = ort.InferenceSession(
+        str(ONNX_PATH),
+        sess_options=sess_opts,
+        providers=["CPUExecutionProvider"],
+    )
     return sess, None
 
 
-def load_json_file(path: Path) -> Optional[Dict]:
+def load_json_file(path: Path) -> Optional[Dict[str, Any]]:
     if not path.exists():
         return None
     with open(path, "r", encoding="utf-8") as f:
         return json.load(f)
 
 
-def _softmax(logits: np.ndarray) -> np.ndarray:
-    shifted = logits - np.max(logits)
-    exps = np.exp(shifted)
-    return (exps / np.sum(exps)).astype(np.float32)
+def _plot_ppi_scope(
+    telemetry: RadarTelemetry,
+    azimuth_deg: float,
+    range_m: float,
+    sweep_deg: float,
+) -> plt.Figure:
+    """Render dark radar-green/cyan Plan Position Indicator (PPI) scope."""
+    fig = plt.figure(figsize=(5.6, 4.6), dpi=140)
+    fig.patch.set_facecolor("#0A101A")
+    ax = fig.add_subplot(111, projection="polar")
+    ax.set_facecolor("#061311")
+    ax.set_theta_zero_location("N")
+    ax.set_theta_direction(-1)
+
+    max_range = 1000.0
+    ax.set_ylim(0, max_range)
+    ax.set_yticks([250, 500, 750, 1000])
+    ax.set_yticklabels(["250m", "500m", "750m", "1km"], color="#10B981", fontsize=7.5)
+    ax.set_rlabel_position(22.5)
+    ax.set_thetagrids(
+        [0, 45, 90, 135, 180, 225, 270, 315],
+        labels=["000° N", "045°", "090° E", "135°", "180° S", "225°", "270° W", "315°"],
+        color="#34D399",
+        fontsize=8,
+    )
+    ax.grid(color="#0F3D32", linestyle="-", linewidth=0.8, alpha=0.85)
+    for spine in ax.spines.values():
+        spine.set_edgecolor("#10B981")
+        spine.set_linewidth(1.2)
+
+    # Simulated rotating radar phosphor sweep trail
+    sweep_rad = np.deg2rad(sweep_deg)
+    for k in range(12):
+        trail_start = sweep_rad - np.deg2rad(k * 3.0)
+        trail_end = sweep_rad - np.deg2rad((k + 1) * 3.0)
+        alpha = max(0.02, 0.22 * (1.0 - k / 12.0))
+        theta_fill = np.linspace(trail_end, trail_start, 10)
+        ax.fill_between(theta_fill, 0, max_range, color="#10B981", alpha=alpha)
+    ax.plot([sweep_rad, sweep_rad], [0, max_range], color="#34D399", linewidth=1.8, alpha=0.95)
+
+    az_rad = np.deg2rad(azimuth_deg)
+    pred = telemetry.predicted_class
+
+    if pred in ("Drone", "Fast Aircraft"):
+        blip_color = "#38BDF8" if pred == "Drone" else "#22C55E"
+        ax.scatter([az_rad], [range_m], s=140, color=blip_color, edgecolors="#F8FAFC", linewidths=1.3, zorder=6)
+        ax.scatter([az_rad], [range_m], s=320, facecolors="none", edgecolors=blip_color, linewidths=1.2, alpha=0.7, zorder=5)
+
+        # Draw radial velocity vector arrow (inward for Approaching, outward for Receding)
+        vec_len = 160.0 if pred == "Drone" else 240.0
+        if telemetry.direction == "Approaching":
+            r_end = max(80.0, range_m - vec_len)
+        elif telemetry.direction == "Receding":
+            r_end = min(max_range - 40.0, range_m + vec_len)
+        else:
+            r_end = range_m
+
+        if abs(r_end - range_m) > 5.0:
+            ax.annotate(
+                "",
+                xy=(az_rad, r_end),
+                xytext=(az_rad, range_m),
+                arrowprops=dict(arrowstyle="->", color="#FACC15", lw=2.0),
+                zorder=7,
+            )
+
+        tag = f"{pred.upper()}\n{telemetry.radial_speed_kmh:.0f} km/h ({telemetry.direction[:3].upper()})"
+        label_r = min(max_range - 90.0, range_m + 115.0)
+        ax.text(
+            az_rad,
+            label_r,
+            tag,
+            color="#F8FAFC",
+            fontsize=7.8,
+            fontweight="bold",
+            ha="center",
+            va="center",
+            bbox=dict(boxstyle="round,pad=0.25", facecolor="#08141E", edgecolor=blip_color, alpha=0.88),
+            zorder=8,
+        )
+    else:
+        # Red/Amber jammed sector cone for Barrage or Sweep/Deception Jamming
+        is_barrage = pred == "Barrage Noise Jamming"
+        jam_color = "#EF4444" if is_barrage else "#F59E0B"
+        half_width_deg = 24.0 if is_barrage else 12.0
+        theta_cone = np.linspace(
+            np.deg2rad(azimuth_deg - half_width_deg),
+            np.deg2rad(azimuth_deg + half_width_deg),
+            32,
+        )
+        ax.fill_between(theta_cone, 0, max_range, color=jam_color, alpha=0.28, zorder=4)
+        ax.plot([theta_cone[0], theta_cone[0]], [0, max_range], color=jam_color, linestyle="--", linewidth=1.2, zorder=5)
+        ax.plot([theta_cone[-1], theta_cone[-1]], [0, max_range], color=jam_color, linestyle="--", linewidth=1.2, zorder=5)
+        # Jamming strobe dashed radial line
+        ax.plot([az_rad, az_rad], [0, max_range], color=jam_color, linestyle=":", linewidth=2.0, zorder=6)
+
+        tag = "BARRAGE JAM SECTOR" if is_barrage else "SWEEP/DECEPTION STROBE"
+        ax.text(
+            az_rad,
+            640.0,
+            f"{tag}\nAZ {azimuth_deg:.0f}°",
+            color="#FEF2F2",
+            fontsize=7.8,
+            fontweight="bold",
+            ha="center",
+            va="center",
+            bbox=dict(boxstyle="round,pad=0.28", facecolor="#2A0B0E", edgecolor=jam_color, alpha=0.90),
+            zorder=8,
+        )
+
+    ax.set_title(
+        f"PPI SCOPE // SWEEP {sweep_deg:.0f}° // {telemetry.carrier_freq_hz/1e9:.3f} GHz",
+        color="#34D399",
+        fontsize=9.5,
+        fontweight="bold",
+        pad=12,
+    )
+    plt.tight_layout()
+    return fig
 
 
 def _plot_iq_waveform(iq: np.ndarray, fs: float) -> plt.Figure:
     t_ms = (np.arange(len(iq)) / fs) * 1000.0
-    # Show first 150 ms (614 samples) for crisp micro-Doppler / chirp envelope visibility
     view_n = min(len(iq), int(0.15 * fs))
-    fig, ax = plt.subplots(figsize=(6.4, 3.6), dpi=140)
+    fig, ax = plt.subplots(figsize=(5.6, 3.2), dpi=135)
     fig.patch.set_facecolor("#0A101A")
     ax.set_facecolor("#0F1724")
 
-    ax.plot(t_ms[:view_n], np.real(iq[:view_n]), color="#38BDF8", linewidth=0.9, alpha=0.9, label="I (In-Phase)")
-    ax.plot(t_ms[:view_n], np.imag(iq[:view_n]), color="#F472B6", linewidth=0.8, alpha=0.75, label="Q (Quadrature)")
-    ax.plot(t_ms[:view_n], np.abs(iq[:view_n]), color="#22C55E", linewidth=1.1, alpha=0.65, linestyle="--", label="|s(t)| Envelope")
+    ax.plot(t_ms[:view_n], np.real(iq[:view_n]), color="#38BDF8", linewidth=0.9, alpha=0.9, label="I")
+    ax.plot(t_ms[:view_n], np.imag(iq[:view_n]), color="#F472B6", linewidth=0.8, alpha=0.75, label="Q")
+    ax.plot(t_ms[:view_n], np.abs(iq[:view_n]), color="#22C55E", linewidth=1.0, alpha=0.65, linestyle="--", label="|s(t)|")
 
-    ax.set_xlabel("Time (ms)", color="#94A3B8", fontsize=9)
-    ax.set_ylabel("Amplitude (norm)", color="#94A3B8", fontsize=9)
+    ax.set_xlabel("Time (ms)", color="#94A3B8", fontsize=8.5)
+    ax.set_ylabel("Amplitude", color="#94A3B8", fontsize=8.5)
     ax.grid(True, color="#1E293B", linewidth=0.7)
-    ax.tick_params(colors="#CBD5E1", labelsize=8)
+    ax.tick_params(colors="#CBD5E1", labelsize=7.5)
     for spine in ax.spines.values():
         spine.set_edgecolor("#1E293B")
     leg = ax.legend(loc="upper right", facecolor="#0A101A", edgecolor="#334155", labelcolor="#E2E8F0", fontsize=7.5, ncol=3)
@@ -176,7 +311,7 @@ def _plot_iq_waveform(iq: np.ndarray, fs: float) -> plt.Figure:
 
 
 def _plot_spectrogram(db_spec: np.ndarray, freqs_hz: np.ndarray, times_s: np.ndarray) -> plt.Figure:
-    fig, ax = plt.subplots(figsize=(6.4, 3.6), dpi=140)
+    fig, ax = plt.subplots(figsize=(5.6, 3.2), dpi=135)
     fig.patch.set_facecolor("#0A101A")
     ax.set_facecolor("#0F1724")
 
@@ -192,13 +327,13 @@ def _plot_spectrogram(db_spec: np.ndarray, freqs_hz: np.ndarray, times_s: np.nda
         vmax=vmax,
     )
     cbar = fig.colorbar(im, ax=ax, pad=0.02)
-    cbar.ax.yaxis.set_tick_params(color="#CBD5E1", labelsize=7.5)
+    cbar.ax.yaxis.set_tick_params(color="#CBD5E1", labelsize=7)
     plt.setp(cbar.ax.get_yticklabels(), color="#CBD5E1")
-    cbar.set_label("Power (dB)", color="#94A3B8", fontsize=8)
+    cbar.set_label("dB", color="#94A3B8", fontsize=8)
 
-    ax.set_xlabel("Time (s)", color="#94A3B8", fontsize=9)
-    ax.set_ylabel("Doppler Frequency (Hz)", color="#94A3B8", fontsize=9)
-    ax.tick_params(colors="#CBD5E1", labelsize=8)
+    ax.set_xlabel("Time (s)", color="#94A3B8", fontsize=8.5)
+    ax.set_ylabel("Doppler (Hz)", color="#94A3B8", fontsize=8.5)
+    ax.tick_params(colors="#CBD5E1", labelsize=7.5)
     for spine in ax.spines.values():
         spine.set_edgecolor("#1E293B")
     plt.tight_layout()
@@ -212,40 +347,23 @@ def _plot_gradcam_overlay(
     times_s: np.ndarray,
     predicted_label: str,
 ) -> plt.Figure:
-    fig, ax = plt.subplots(figsize=(6.4, 3.6), dpi=140)
+    fig, ax = plt.subplots(figsize=(5.6, 3.2), dpi=135)
     fig.patch.set_facecolor("#0A101A")
     ax.set_facecolor("#0F1724")
 
     extent = [float(times_s[0]), float(times_s[-1]), float(freqs_hz[0]), float(freqs_hz[-1])]
     vmin = float(np.percentile(db_spec, 5))
     vmax = float(np.percentile(db_spec, 99.5))
-    ax.imshow(
-        db_spec,
-        aspect="auto",
-        origin="lower",
-        extent=extent,
-        cmap="gray",
-        vmin=vmin,
-        vmax=vmax,
-    )
-    im = ax.imshow(
-        heatmap,
-        aspect="auto",
-        origin="lower",
-        extent=extent,
-        cmap="turbo",
-        alpha=0.58,
-        vmin=0.0,
-        vmax=1.0,
-    )
+    ax.imshow(db_spec, aspect="auto", origin="lower", extent=extent, cmap="gray", vmin=vmin, vmax=vmax)
+    im = ax.imshow(heatmap, aspect="auto", origin="lower", extent=extent, cmap="turbo", alpha=0.58, vmin=0.0, vmax=1.0)
     cbar = fig.colorbar(im, ax=ax, pad=0.02)
-    cbar.ax.yaxis.set_tick_params(color="#CBD5E1", labelsize=7.5)
+    cbar.ax.yaxis.set_tick_params(color="#CBD5E1", labelsize=7)
     plt.setp(cbar.ax.get_yticklabels(), color="#CBD5E1")
-    cbar.set_label(f"Grad-CAM ({predicted_label})", color="#94A3B8", fontsize=8)
+    cbar.set_label(f"XAI ({predicted_label.split()[0]})", color="#94A3B8", fontsize=7.5)
 
-    ax.set_xlabel("Time (s)", color="#94A3B8", fontsize=9)
-    ax.set_ylabel("Doppler Frequency (Hz)", color="#94A3B8", fontsize=9)
-    ax.tick_params(colors="#CBD5E1", labelsize=8)
+    ax.set_xlabel("Time (s)", color="#94A3B8", fontsize=8.5)
+    ax.set_ylabel("Doppler (Hz)", color="#94A3B8", fontsize=8.5)
+    ax.tick_params(colors="#CBD5E1", labelsize=7.5)
     for spine in ax.spines.values():
         spine.set_edgecolor("#1E293B")
     plt.tight_layout()
@@ -253,7 +371,7 @@ def _plot_gradcam_overlay(
 
 
 def _plot_confidence_bars(probs: np.ndarray, pred_idx: int, true_idx: int) -> plt.Figure:
-    fig, ax = plt.subplots(figsize=(6.4, 3.1), dpi=140)
+    fig, ax = plt.subplots(figsize=(6.0, 3.1), dpi=140)
     fig.patch.set_facecolor("#0A101A")
     ax.set_facecolor("#0F1724")
 
@@ -268,14 +386,14 @@ def _plot_confidence_bars(probs: np.ndarray, pred_idx: int, true_idx: int) -> pl
         else:
             colors.append("#334155")
 
-    bars = ax.barh(y_pos, probs * 100.0, color=colors, edgecolor="#475569", height=0.58)
+    bars = ax.barh(y_pos, probs * 100.0, color=colors, edgecolor="#475569", height=0.56)
     ax.set_yticks(y_pos)
-    ax.set_yticklabels(short_names, color="#E2E8F0", fontsize=9.5, fontweight="bold")
+    ax.set_yticklabels(short_names, color="#E2E8F0", fontsize=9.2, fontweight="bold")
     ax.invert_yaxis()
-    ax.set_xlim(0.0, 112.0)
-    ax.set_xlabel("Softmax Confidence (%)", color="#94A3B8", fontsize=9)
+    ax.set_xlim(0.0, 113.0)
+    ax.set_xlabel("ONNX Softmax Confidence (%)", color="#94A3B8", fontsize=8.8)
     ax.grid(True, axis="x", color="#1E293B", linewidth=0.7)
-    ax.tick_params(colors="#CBD5E1", labelsize=8.5)
+    ax.tick_params(colors="#CBD5E1", labelsize=8.2)
     for spine in ax.spines.values():
         spine.set_edgecolor("#1E293B")
 
@@ -287,7 +405,7 @@ def _plot_confidence_bars(probs: np.ndarray, pred_idx: int, true_idx: int) -> pl
             va="center",
             ha="left",
             color="#F8FAFC",
-            fontsize=8.8,
+            fontsize=8.6,
             fontweight="bold",
         )
 
@@ -295,21 +413,24 @@ def _plot_confidence_bars(probs: np.ndarray, pred_idx: int, true_idx: int) -> pl
     return fig
 
 
-def run_live_inference(
+def run_live_frame(
     target_class: str,
     snr_db: float,
-    velocity_mps: float,
-    rotor_rate_hz: float,
-    sweep_bw_hz: float,
-    sweep_rate_hz: float,
-    barrage_bw_frac: float,
-    engine_choice: str,
+    carrier_freq_hz: float,
+    doppler_hz: Optional[float],
+    rotor_rate_hz: Optional[float],
+    sweep_bw_hz: Optional[float],
+    sweep_rate_hz: Optional[float],
+    barrage_bw_frac: Optional[float],
     run_counter: int,
-) -> Dict:
-    cfg = SignalConfig(fs=4096.0, duration=0.5, carrier_freq_hz=2.4e9, seed=SEED)
-    rng = np.random.default_rng(SEED + run_counter * 97)
+    azimuth_deg: Optional[float] = None,
+    range_m: Optional[float] = None,
+    sweep_deg: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Generate a synthetic IQ frame, classify with ONNX Runtime, compute Grad-CAM with PyTorch, and estimate physics parameters."""
+    cfg = SignalConfig(fs=4096.0, duration=0.5, carrier_freq_hz=carrier_freq_hz, seed=SEED)
+    rng = np.random.default_rng(SEED + run_counter * 131)
 
-    doppler_hz = velocity_to_doppler(velocity_mps, cfg.carrier_freq_hz)
     iq, meta = generate_signal(
         target_class=target_class,
         snr_db=snr_db,
@@ -323,39 +444,38 @@ def run_live_inference(
         return_meta=True,
     )
 
-    norm_tensor, db_spec, freqs_hz, times_s = iq_to_spectrogram_with_axes(iq, fs=cfg.fs)
-    input_np = norm_tensor[np.newaxis, :, :, :].astype(np.float32)
-
-    pt_model, pt_err = load_pytorch_model()
     ort_sess, ort_err = load_onnx_session()
-
+    pt_model, pt_err = load_pytorch_model()
+    if ort_sess is None:
+        raise RuntimeError(ort_err or "ONNX Runtime session unavailable")
     if pt_model is None:
-        raise RuntimeError(pt_err or "PyTorch model unavailable")
+        raise RuntimeError(pt_err or "PyTorch model unavailable for Grad-CAM")
 
-    # Measure inference latency on selected engine
-    if engine_choice == "ONNX Runtime (CPU)" and ort_sess is not None:
-        t0 = time.perf_counter()
-        logits = ort_sess.run(["logits"], {"spectrogram": input_np})[0][0]
-        latency_ms = (time.perf_counter() - t0) * 1000.0
-        probs = _softmax(logits)
-        # Use PyTorch hooks for Grad-CAM visual explanation
-        heatmap, _, _ = pt_model.compute_gradcam(torch.from_numpy(input_np))
-    else:
-        t0 = time.perf_counter()
-        with torch.no_grad():
-            logits_t = pt_model(torch.from_numpy(input_np))
-        latency_ms = (time.perf_counter() - t0) * 1000.0
-        logits = logits_t[0].numpy()
-        probs = _softmax(logits)
-        heatmap, _, _ = pt_model.compute_gradcam(torch.from_numpy(input_np))
+    # Run ONNX classification + STFT + physical DSP parameter estimation + timing
+    telemetry, (norm_tensor, db_spec, freqs_hz, times_s) = estimate_radar_parameters(
+        iq_signal=iq,
+        fs=cfg.fs,
+        carrier_freq_hz=carrier_freq_hz,
+        onnx_session=ort_sess,
+    )
 
-    pred_idx = int(np.argmax(probs))
+    # Use PyTorch ONLY for Grad-CAM visual attention overlay
+    input_np = norm_tensor[np.newaxis, :, :, :].astype(np.float32)
+    heatmap, _, _ = pt_model.compute_gradcam(torch.from_numpy(input_np))
+
+    probs = np.array([telemetry.probabilities[name] for name in CLASS_NAMES], dtype=np.float32)
+    pred_idx = CLASS_NAMES.index(telemetry.predicted_class)
     true_idx = CLASS_NAMES.index(target_class)
+
+    az = azimuth_deg if azimuth_deg is not None else float((42.0 + run_counter * 53.0) % 360.0)
+    rng_m = range_m if range_m is not None else float(360.0 + ((run_counter * 137) % 520))
+    swp = sweep_deg if sweep_deg is not None else float((az + 12.0) % 360.0)
 
     return {
         "iq": iq,
         "fs": cfg.fs,
         "meta": meta,
+        "telemetry": telemetry,
         "db_spec": db_spec,
         "freqs_hz": freqs_hz,
         "times_s": times_s,
@@ -363,22 +483,128 @@ def run_live_inference(
         "probs": probs,
         "pred_idx": pred_idx,
         "true_idx": true_idx,
-        "pred_label": CLASS_NAMES[pred_idx],
         "true_label": target_class,
-        "confidence": float(probs[pred_idx]),
-        "latency_ms": float(latency_ms),
-        "engine": engine_choice if ort_sess is not None else "PyTorch (CPU)",
         "snr_db": float(snr_db),
+        "azimuth_deg": az,
+        "range_m": rng_m,
+        "sweep_deg": swp,
     }
+
+
+def _render_tab1_console(res: Dict[str, Any], scan_history: Optional[List[Dict[str, Any]]] = None) -> None:
+    tel: RadarTelemetry = res["telemetry"]
+    match = res["pred_idx"] == res["true_idx"]
+    status_html = (
+        '<span class="status-match">LOCKED / MATCH</span>'
+        if match
+        else '<span class="status-mismatch">MISMATCH</span>'
+    )
+
+    # Top-row Live Telemetry Metric Cards
+    k1, k2, k3, k4 = st.columns(4)
+    with k1:
+        st.markdown(
+            f"""
+            <div class="telemetry-card">
+                <div class="telemetry-label">1. Predicted Threat &amp; Confidence</div>
+                <div class="telemetry-value">{tel.predicted_class} ({tel.confidence * 100:.2f}%)</div>
+                <div class="telemetry-sub">Truth: {res['true_label']} &bull; {status_html}</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    with k2:
+        dir_color = "#38BDF8" if tel.direction == "Approaching" else ("#F59E0B" if tel.direction == "Receding" else "#94A3B8")
+        st.markdown(
+            f"""
+            <div class="telemetry-card">
+                <div class="telemetry-label">2. Radial Speed &amp; Vector</div>
+                <div class="telemetry-value" style="color:{dir_color};">{tel.radial_speed_kmh:.1f} km/h &bull; {tel.direction}</div>
+                <div class="telemetry-sub">Peak Doppler: {tel.peak_doppler_hz:+.1f} Hz ({tel.radial_velocity_mps:+.2f} m/s)</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    with k3:
+        st.markdown(
+            f"""
+            <div class="telemetry-card">
+                <div class="telemetry-label">3. {tel.primary_metric_label}</div>
+                <div class="telemetry-value" style="color:#E2E8F0;font-size:1.05rem;">{tel.primary_metric_value}</div>
+                <div class="telemetry-sub">SNR: {res['snr_db']:+.1f} dB &bull; Band: {tel.carrier_freq_hz/1e9:.3f} GHz</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+    with k4:
+        st.markdown(
+            f"""
+            <div class="telemetry-card">
+                <div class="telemetry-label">4. ONNX Latency &amp; Frame Window</div>
+                <div class="telemetry-value" style="color:#22C55E;">{tel.onnx_inference_ms:.3f} ms &bull; {tel.observation_window_ms:.0f} ms</div>
+                <div class="telemetry-sub">STFT: {tel.stft_compute_ms:.2f} ms | Total: {tel.total_compute_ms:.2f} ms</div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+    # Row 1: Virtual Radar PPI Scope + Class Confidence & Timing Breakdown
+    r1_c1, r1_c2 = st.columns([1.0, 1.1])
+    with r1_c1:
+        st.markdown('<div class="panel-header">VIRTUAL RADAR PPI SCOPE (POLAR TACTICAL DISPLAY)</div>', unsafe_allow_html=True)
+        fig_ppi = _plot_ppi_scope(tel, res["azimuth_deg"], res["range_m"], res["sweep_deg"])
+        st.pyplot(fig_ppi, use_container_width=True)
+        plt.close(fig_ppi)
+
+    with r1_c2:
+        st.markdown('<div class="panel-header">ONNX CLASS CONFIDENCE &amp; PIPELINE TIMING</div>', unsafe_allow_html=True)
+        fig_conf = _plot_confidence_bars(res["probs"], res["pred_idx"], res["true_idx"])
+        st.pyplot(fig_conf, use_container_width=True)
+        plt.close(fig_conf)
+        st.caption(
+            f"Observation Window: `{tel.observation_window_ms:.0f} ms` ({tel.num_samples} IQ @ {tel.fs_hz:.0f} Hz) | "
+            f"STFT: `{tel.stft_compute_ms:.3f} ms` | ONNX: `{tel.onnx_inference_ms:.3f} ms` | "
+            f"DSP: `{tel.dsp_estimate_ms:.3f} ms` | Total: `{tel.total_compute_ms:.3f} ms`"
+        )
+
+    # Row 2: I/Q Waveform + STFT Spectrogram + Grad-CAM Overlay
+    r2_c1, r2_c2, r2_c3 = st.columns(3)
+    with r2_c1:
+        st.markdown('<div class="panel-header">TIME-DOMAIN I/Q (150 MS)</div>', unsafe_allow_html=True)
+        fig_iq = _plot_iq_waveform(res["iq"], res["fs"])
+        st.pyplot(fig_iq, use_container_width=True)
+        plt.close(fig_iq)
+
+    with r2_c2:
+        st.markdown('<div class="panel-header">STFT SPECTROGRAM (DB)</div>', unsafe_allow_html=True)
+        fig_spec = _plot_spectrogram(res["db_spec"], res["freqs_hz"], res["times_s"])
+        st.pyplot(fig_spec, use_container_width=True)
+        plt.close(fig_spec)
+
+    with r2_c3:
+        st.markdown('<div class="panel-header">GRAD-CAM ATTENTION (PYTORCH XAI)</div>', unsafe_allow_html=True)
+        fig_cam = _plot_gradcam_overlay(
+            res["db_spec"],
+            res["heatmap"],
+            res["freqs_hz"],
+            res["times_s"],
+            tel.predicted_class,
+        )
+        st.pyplot(fig_cam, use_container_width=True)
+        plt.close(fig_cam)
+
+    if scan_history:
+        st.markdown('<div class="panel-header">LIVE AUTO-SCAN SWEEP LOG (5 SWEEPS)</div>', unsafe_allow_html=True)
+        st.dataframe(pd.DataFrame(scan_history), use_container_width=True, hide_index=True)
 
 
 def main() -> None:
     st.markdown(
         """
         <div class="hud-banner">
-            <div class="hud-title">RADARSHIELD AI // MICRO-DOPPLER &amp; EW THREAT TELEMETRY</div>
+            <div class="hud-title">RADARSHIELD AI v2.0 // VIRTUAL LIVE RADAR &amp; EW CONSOLE</div>
             <div class="hud-subtitle">
-                100% Python Synthetic I/Q Radar Receiver &bull; STFT Time-Frequency CNN &bull; Grad-CAM XAI &bull; ONNX Edge Inference
+                Complex I/Q Physics Engine &bull; Real-Time Doppler &amp; Micro-Doppler DSP &bull; Polar PPI Scope &bull; ONNX Inference + PyTorch Grad-CAM XAI
             </div>
         </div>
         """,
@@ -386,7 +612,14 @@ def main() -> None:
     )
 
     with st.sidebar:
-        st.markdown("### 🎛️ Signal & EW Controls")
+        st.markdown("### 📡 Radar RF & EW Controls")
+        band_label = st.selectbox(
+            "Radar Band / Carrier Frequency",
+            options=list(RADAR_BANDS.keys()),
+            index=0,
+        )
+        carrier_freq_hz = RADAR_BANDS[band_label]
+
         target_class = st.selectbox(
             "Threat Class",
             options=list(CLASS_NAMES),
@@ -400,30 +633,36 @@ def main() -> None:
             step=1,
         )
 
-        st.markdown("#### Kinematics / Waveform Parameters")
+        st.markdown("#### Target Kinematics / Waveform")
+        doppler_hz: Optional[float] = None
+        rotor_rate_hz: Optional[float] = None
+        sweep_bw_hz: Optional[float] = None
+        sweep_rate_hz: Optional[float] = None
+        barrage_bw_frac: Optional[float] = None
+
         if target_class == "Drone":
-            velocity_mps = st.slider("Radial Velocity (m/s)", min_value=2.0, max_value=32.0, value=14.0, step=1.0)
-            rotor_rate_hz = st.slider("Rotor Spin Rate (Hz)", min_value=18.0, max_value=60.0, value=36.0, step=1.0)
-            sweep_bw_hz, sweep_rate_hz, barrage_bw_frac = 2400.0, 8.0, 0.78
-            st.caption(f"Base Doppler Shift: `{velocity_to_doppler(velocity_mps):.1f} Hz` @ 2.4 GHz")
+            direction_sign = st.radio("Target Vector", options=["Approaching (+fd)", "Receding (-fd)"], index=0, horizontal=True)
+            speed_mps = st.slider("Radial Speed (m/s)", min_value=1.0, max_value=12.0, value=4.5, step=0.5)
+            rotor_rate_hz = st.slider("Rotor Spin Rate (Hz)", min_value=20.0, max_value=60.0, value=36.0, step=1.0)
+            signed_v = speed_mps if "Approaching" in direction_sign else -speed_mps
+            raw_fd = velocity_to_doppler(signed_v, carrier_freq_hz)
+            doppler_hz = float(np.clip(raw_fd, -480.0, 480.0))
+            st.caption(f"Doppler Shift: `{doppler_hz:+.1f} Hz` @ `{carrier_freq_hz/1e9:.3f} GHz`")
         elif target_class == "Fast Aircraft":
-            velocity_mps = st.slider("Radial Velocity (m/s)", min_value=45.0, max_value=115.0, value=78.0, step=1.0)
-            rotor_rate_hz, sweep_bw_hz, sweep_rate_hz, barrage_bw_frac = 35.0, 2400.0, 8.0, 0.78
-            st.caption(f"Base Doppler Shift: `{velocity_to_doppler(velocity_mps):.1f} Hz` @ 2.4 GHz")
+            direction_sign = st.radio("Target Vector", options=["Approaching (+fd)", "Receding (-fd)"], index=0, horizontal=True)
+            speed_mps = st.slider("Radial Speed (m/s)", min_value=10.0, max_value=75.0, value=20.0, step=1.0)
+            signed_v = speed_mps if "Approaching" in direction_sign else -speed_mps
+            raw_fd = velocity_to_doppler(signed_v, carrier_freq_hz)
+            # Keep within unambiguous training range [720, 1780] Hz magnitude
+            mag_fd = float(np.clip(abs(raw_fd), 750.0, 1750.0))
+            doppler_hz = mag_fd if "Approaching" in direction_sign else -mag_fd
+            st.caption(f"Doppler Shift: `{doppler_hz:+.1f} Hz` @ `{carrier_freq_hz/1e9:.3f} GHz`")
         elif target_class == "Barrage Noise Jamming":
             barrage_bw_frac = st.slider("Jamming Bandwidth Fraction", min_value=0.45, max_value=0.95, value=0.78, step=0.05)
-            velocity_mps, rotor_rate_hz, sweep_bw_hz, sweep_rate_hz = 15.0, 35.0, 2400.0, 8.0
             st.caption(f"Occupied BW: `{barrage_bw_frac * 4096.0:.0f} Hz`")
         else:
             sweep_bw_hz = st.slider("Sweep Bandwidth (Hz)", min_value=800.0, max_value=3600.0, value=2600.0, step=100.0)
             sweep_rate_hz = st.slider("Sweep Repetition Rate (Hz)", min_value=3.0, max_value=16.0, value=8.0, step=1.0)
-            velocity_mps, rotor_rate_hz, barrage_bw_frac = 15.0, 35.0, 0.78
-
-        engine_choice = st.radio(
-            "Inference Runtime",
-            options=["ONNX Runtime (CPU)", "PyTorch (CPU)"],
-            index=0,
-        )
 
         if "run_counter" not in st.session_state:
             st.session_state.run_counter = 0
@@ -434,125 +673,102 @@ def main() -> None:
             use_container_width=True,
         )
 
-    if generate_clicked or "last_result" not in st.session_state:
-        if generate_clicked:
-            st.session_state.run_counter += 1
-        try:
-            st.session_state.last_result = run_live_inference(
-                target_class=target_class,
-                snr_db=float(snr_db),
-                velocity_mps=float(velocity_mps),
-                rotor_rate_hz=float(rotor_rate_hz),
-                sweep_bw_hz=float(sweep_bw_hz),
-                sweep_rate_hz=float(sweep_rate_hz),
-                barrage_bw_frac=float(barrage_bw_frac),
-                engine_choice=engine_choice,
-                run_counter=st.session_state.run_counter,
-            )
-        except Exception as exc:
-            st.error(f"Inference error: {exc}. Run `python -m src.train` and `python -m src.benchmark_latency` first.")
-            return
-
-    res = st.session_state.last_result
-
     tab1, tab2 = st.tabs(
-        ["📡 Live Radar Testing Workbench", "📊 Model Performance & Benchmarks"]
+        ["📡 Live Radar Console (PPI & Telemetry)", "📊 Model Performance & Benchmarks"]
     )
 
     with tab1:
-        # Top telemetry readout bar
-        k1, k2, k3, k4 = st.columns(4)
-        match = res["pred_idx"] == res["true_idx"]
-        status_html = (
-            '<span class="status-match">LOCKED / MATCH</span>'
-            if match
-            else '<span class="status-mismatch">MISMATCH</span>'
-        )
-        with k1:
-            st.markdown(
-                f"""
-                <div class="telemetry-card">
-                    <div class="telemetry-label">Predicted Threat</div>
-                    <div class="telemetry-value">{res['pred_label']}</div>
-                </div>
-                """,
-                unsafe_allow_html=True,
+        ctrl_col1, ctrl_col2 = st.columns([1.15, 2.2])
+        with ctrl_col1:
+            auto_scan_clicked = st.button(
+                "🔄 Run Live Auto-Scan Demo (5 Sweeps)",
+                use_container_width=True,
             )
-        with k2:
-            st.markdown(
-                f"""
-                <div class="telemetry-card">
-                    <div class="telemetry-label">Ground Truth &amp; Status</div>
-                    <div class="telemetry-value" style="font-size:1.05rem;">{res['true_label']} &bull; {status_html}</div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-        with k3:
-            st.markdown(
-                f"""
-                <div class="telemetry-card">
-                    <div class="telemetry-label">Classifier Confidence</div>
-                    <div class="telemetry-value" style="color:#38BDF8;">{res['confidence'] * 100:.2f}%</div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-        with k4:
-            st.markdown(
-                f"""
-                <div class="telemetry-card">
-                    <div class="telemetry-label">Inference Latency ({res['engine'].split()[0]})</div>
-                    <div class="telemetry-value" style="color:#22C55E;">{res['latency_ms']:.3f} ms</div>
-                </div>
-                """,
-                unsafe_allow_html=True,
-            )
-
-        # 4-panel workbench grid
-        row1_col1, row1_col2 = st.columns(2)
-        with row1_col1:
-            st.markdown('<div class="panel-header">1. TIME-DOMAIN I/Q WAVEFORM (FIRST 150 MS)</div>', unsafe_allow_html=True)
-            fig_iq = _plot_iq_waveform(res["iq"], res["fs"])
-            st.pyplot(fig_iq, use_container_width=True)
-            plt.close(fig_iq)
-
-        with row1_col2:
-            st.markdown('<div class="panel-header">2. STFT LOG-MAGNITUDE SPECTROGRAM (4096 HZ)</div>', unsafe_allow_html=True)
-            fig_spec = _plot_spectrogram(res["db_spec"], res["freqs_hz"], res["times_s"])
-            st.pyplot(fig_spec, use_container_width=True)
-            plt.close(fig_spec)
-
-        row2_col1, row2_col2 = st.columns(2)
-        with row2_col1:
-            st.markdown('<div class="panel-header">3. GRAD-CAM ATTENTION OVERLAY (FINAL CONV LAYER)</div>', unsafe_allow_html=True)
-            fig_cam = _plot_gradcam_overlay(
-                res["db_spec"],
-                res["heatmap"],
-                res["freqs_hz"],
-                res["times_s"],
-                res["pred_label"],
-            )
-            st.pyplot(fig_cam, use_container_width=True)
-            plt.close(fig_cam)
-
-        with row2_col2:
-            st.markdown('<div class="panel-header">4. CLASS CONFIDENCE &amp; TELEMETRY READOUT</div>', unsafe_allow_html=True)
-            fig_conf = _plot_confidence_bars(res["probs"], res["pred_idx"], res["true_idx"])
-            st.pyplot(fig_conf, use_container_width=True)
-            plt.close(fig_conf)
+        with ctrl_col2:
             st.caption(
-                f"Active SNR: `{res['snr_db']:+.1f} dB` | "
-                f"Frame Length: `{len(res['iq'])} IQ samples ({len(res['iq'])/res['fs']*1000:.0f} ms)` | "
-                f"Engine: `{res['engine']}`"
+                f"Active Carrier: `{band_label}` | Inference Engine: `ONNX Runtime (CPU)` | "
+                f"XAI: `PyTorch Grad-CAM`"
             )
+
+        live_placeholder = st.empty()
+
+        if auto_scan_clicked:
+            sweep_schedule = [
+                ("Drone", 12.0, 35.0, 420.0, {"doppler_hz": 260.0, "rotor_rate_hz": 36.0}),
+                ("Fast Aircraft", 10.0, 108.0, 740.0, {"doppler_hz": -1250.0}),
+                ("Sweep/Deception Jamming", 6.0, 185.0, 620.0, {"sweep_bw_hz": 2600.0, "sweep_rate_hz": 9.0}),
+                ("Barrage Noise Jamming", 8.0, 260.0, 580.0, {"barrage_bw_frac": 0.80}),
+                ("Drone", -5.0, 325.0, 390.0, {"doppler_hz": 310.0, "rotor_rate_hz": 42.0}),
+            ]
+            scan_history: List[Dict[str, Any]] = []
+            for sweep_idx, (s_cls, s_snr, s_az, s_rng, extra) in enumerate(sweep_schedule, start=1):
+                st.session_state.run_counter += 1
+                res = run_live_frame(
+                    target_class=s_cls,
+                    snr_db=s_snr,
+                    carrier_freq_hz=carrier_freq_hz,
+                    doppler_hz=extra.get("doppler_hz"),
+                    rotor_rate_hz=extra.get("rotor_rate_hz"),
+                    sweep_bw_hz=extra.get("sweep_bw_hz"),
+                    sweep_rate_hz=extra.get("sweep_rate_hz"),
+                    barrage_bw_frac=extra.get("barrage_bw_frac"),
+                    run_counter=st.session_state.run_counter,
+                    azimuth_deg=s_az,
+                    range_m=s_rng,
+                    sweep_deg=s_az,
+                )
+                t_m: RadarTelemetry = res["telemetry"]
+                scan_history.append(
+                    {
+                        "Sweep": f"#{sweep_idx} ({s_az:.0f}°)",
+                        "True Class": s_cls,
+                        "SNR (dB)": f"{s_snr:+.0f}",
+                        "Predicted": t_m.predicted_class,
+                        "Confidence": f"{t_m.confidence * 100:.2f}%",
+                        "Speed / Dir": f"{t_m.radial_speed_kmh:.1f} km/h ({t_m.direction})",
+                        "Secondary Metric": t_m.primary_metric_value,
+                        "ONNX (ms)": f"{t_m.onnx_inference_ms:.3f}",
+                    }
+                )
+                st.session_state.last_result = res
+                st.session_state.scan_history = list(scan_history)
+                with live_placeholder.container():
+                    _render_tab1_console(res, scan_history=scan_history)
+                if sweep_idx < len(sweep_schedule):
+                    time.sleep(0.35)
+        else:
+            if generate_clicked or "last_result" not in st.session_state:
+                if generate_clicked:
+                    st.session_state.run_counter += 1
+                    st.session_state.scan_history = None
+                try:
+                    st.session_state.last_result = run_live_frame(
+                        target_class=target_class,
+                        snr_db=float(snr_db),
+                        carrier_freq_hz=carrier_freq_hz,
+                        doppler_hz=doppler_hz,
+                        rotor_rate_hz=rotor_rate_hz,
+                        sweep_bw_hz=sweep_bw_hz,
+                        sweep_rate_hz=sweep_rate_hz,
+                        barrage_bw_frac=barrage_bw_frac,
+                        run_counter=st.session_state.run_counter,
+                    )
+                except Exception as exc:
+                    st.error(f"Inference error: {exc}")
+                    return
+
+            with live_placeholder.container():
+                _render_tab1_console(
+                    st.session_state.last_result,
+                    scan_history=st.session_state.get("scan_history"),
+                )
 
     with tab2:
         metrics = load_json_file(METRICS_PATH)
         bench = load_json_file(BENCHMARK_PATH)
 
         if metrics is None or bench is None:
-            st.warning("Training metrics or ONNX benchmark JSONs not found in `outputs/`. Run `train.py` and `benchmark_latency.py`.")
+            st.warning("Training metrics or ONNX benchmark JSONs not found in `outputs/`.")
             return
 
         test_m = metrics["test_metrics"]

@@ -121,19 +121,20 @@ All metrics were measured on the held-out stratified test split (**360 samples**
 
 ```text
 radarshield-ai/
-├── app.py                        # Dark defence-grade Streamlit telemetry workbench
-├── requirements.txt              # Python dependencies
+├── app.py                        # v2.0 Virtual Live Radar Console & EW Telemetry UI
+├── requirements.txt              # CPU-indexed dependencies (Streamlit Cloud ready)
 ├── pytest.ini                    # Pytest root pythonpath configuration
 ├── .streamlit/config.toml        # Streamlit dark theme configuration
 ├── src/
 │   ├── __init__.py
 │   ├── signal_generator.py       # Synthetic complex IQ radar & EW signal engine
 │   ├── spectrogram.py            # Two-sided STFT log-magnitude feature extractor
+│   ├── parameter_estimator.py    # v2.0 Physics DSP parameter & timing estimator
 │   ├── model.py                  # Compact 48.8K-param 2D CNN + Grad-CAM hooks
 │   ├── train.py                  # 2,400-sample training, evaluation & Agg plotting
 │   └── benchmark_latency.py      # ONNX export, numerical parity & 200-run benchmark
 ├── tests/
-│   └── test_pipeline.py          # Automated pytest suite (6/6 passing)
+│   └── test_pipeline.py          # Automated pytest suite (10/10 passing)
 └── outputs/
     ├── radarshield_cnn.pth       # Trained PyTorch checkpoint
     ├── radarshield_cnn.onnx      # Exported ONNX edge model
@@ -141,12 +142,41 @@ radarshield-ai/
     ├── benchmark.json            # ONNX vs PyTorch latency & parity report
     ├── confusion_matrix.png      # High-DPI test confusion matrix
     ├── accuracy_vs_snr.png       # High-DPI SNR degradation curve
-    └── dashboard_preview.png     # Verified Streamlit UI capture
+    └── dashboard_preview.png     # Verified v2.0 Streamlit UI capture
 ```
 
 ---
 
-## 6. Setup & Execution
+## 6. v2.0 Live Radar Console & Parameter Extraction
+
+**RadarShield AI v2.0** upgrades the workbench into a real-time tactical radar & EW console without retraining or altering the verified CNN weights (`radarshield_cnn.pth` / `radarshield_cnn.onnx`):
+
+### 6.1 Physics-Based DSP Parameter Extraction (`src/parameter_estimator.py`)
+From each raw complex baseband frame ($f_s = 4096\text{ Hz}$, $N = 2048$, **500 ms** observation window) and its STFT spectrogram, the estimator computes:
+- **Peak Doppler & Radial Velocity:** Locates peak frequency $f_d$ from the two-sided Hann-windowed FFT spectrum and converts to radial velocity for the operator-selected carrier frequency $f_c$ (**X-Band `10.525 GHz`**, **S-Band `3.000 GHz`**, or **K-Band `24.000 GHz`**):
+  $$v = \frac{f_d \cdot c}{2 f_c} \quad (\text{m/s}), \qquad |v|_{\text{km/h}} = 3.6 \, |v|$$
+  Classifies target vector as **Approaching** ($f_d > +15\text{ Hz}$), **Receding** ($f_d < -15\text{ Hz}$), or **Stationary/Clutter** ($|f_d| \le 15\text{ Hz}$).
+- **Class-Specific EW & Target Telemetry:**
+  - **Drone:** Harmonic Sum Spectrum over demodulated micro-Doppler sidebands ($18\text{--}62\text{ Hz}$) to recover sideband spacing ($\text{Hz}$) and estimated rotor blade-flash $\text{RPM}$.
+  - **Fast Aircraft:** Steady Doppler shift ($\text{Hz}$) and radial speed ($\text{km/h}$).
+  - **Sweep/Deception Jamming:** Time-frequency STFT ridge tracking to extract chirp sweep bandwidth ($\text{Hz}$) and sweep rate ($\text{Hz/s}$).
+  - **Barrage Noise Jamming:** Smoothed Welch spectrum occupied bandwidth ($\text{Hz}$) and mean power spectral density ($\text{dB}$).
+- **Per-Frame Compute Telemetry:** Reports `observation_window_ms` (`500 ms`), `stft_compute_ms`, `onnx_inference_ms`, `dsp_estimate_ms`, and `total_compute_ms`.
+
+### 6.2 Virtual Console UI Features (`app.py`)
+- **ONNX-First Live Inference:** Runs classification exclusively on `outputs/radarshield_cnn.onnx` via ONNX Runtime CPU, invoking PyTorch (`outputs/radarshield_cnn.pth`) only for Grad-CAM attention overlays.
+- **4 Top-Row Live Telemetry Cards:** Predicted Threat + Confidence, Radial Speed + Direction, Signal-Specific Metric, and ONNX Inference Latency + Frame Window (`500 ms`).
+- **Virtual Radar PPI (Plan Position Indicator) Scope:** Dark radar-green/cyan polar tactical display with range rings (`250 m`–`1 km`), rotating phosphor sweep trail, target blips with radial velocity vector arrows (`Drone` / `Fast Aircraft`), and red/amber jammed sector cones (`Barrage` / `Sweep Jamming`).
+- **Live Auto-Scan Demo (`5 Sweeps`):** Sequentially generates, classifies, and plots 5 radar sweeps across threat classes and SNRs (`+12 dB` to `-5 dB`) while updating the PPI scope, spectrograms, Grad-CAM, telemetry cards, and sweep log table in real time.
+
+### 6.3 Deploy on Streamlit Community Cloud (3 Steps)
+1. **Push / Fork Repository:** Ensure `requirements.txt` (prefixed with `--extra-index-url https://download.pytorch.org/whl/cpu`) and `outputs/` artifacts are committed on `main`.
+2. **Connect App on `share.streamlit.io`:** Sign in to [Streamlit Community Cloud](https://share.streamlit.io/), click **New app**, select `nchetannayaka1988-gif/radarshield-ai`, branch `main`, and main file path `app.py`.
+3. **Deploy:** Click **Deploy!** — all relative paths resolve via `Path(__file__).resolve().parent` and pre-trained ONNX/PyTorch artifacts load immediately with zero runtime training required.
+
+---
+
+## 7. Setup & Execution
 
 ```bash
 # 1. Create and activate virtual environment
@@ -154,15 +184,15 @@ python3 -m venv venv
 source venv/bin/activate
 pip install -r requirements.txt
 
-# 2. Run unit test suite (6/6 tests)
+# 2. Run unit test suite (10/10 tests)
 pytest -v
 
-# 3. Train CNN and generate evaluation artifacts
+# 3. Train CNN and generate evaluation artifacts (optional; pre-trained weights included)
 python src/train.py
 
 # 4. Export ONNX model and benchmark edge latency
 python src/benchmark_latency.py
 
-# 5. Launch interactive RadarShield AI workbench
+# 5. Launch interactive RadarShield AI v2.0 Live Radar Console
 streamlit run app.py
 ```

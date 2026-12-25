@@ -115,3 +115,121 @@ def test_onnx_export_and_parity(tmp_path: Path) -> None:
 
     assert pt_out.shape == ort_out.shape == (1, len(CLASS_NAMES))
     assert np.allclose(pt_out, ort_out, atol=1e-4, rtol=1e-4)
+
+
+def test_doppler_velocity_formula_and_direction() -> None:
+    from src.parameter_estimator import RADAR_BANDS, doppler_to_velocity
+    from src.signal_generator import SPEED_OF_LIGHT
+
+    fc = RADAR_BANDS["X-Band (10.525 GHz)"]
+    v_mps, speed_kmh, direction = doppler_to_velocity(500.0, carrier_freq_hz=fc)
+    expected_v = (500.0 * SPEED_OF_LIGHT) / (2.0 * fc)
+    assert pytest.approx(v_mps, rel=1e-6) == expected_v
+    assert pytest.approx(speed_kmh, rel=1e-6) == abs(expected_v) * 3.6
+    assert direction == "Approaching"
+
+    v_neg, _, dir_neg = doppler_to_velocity(-500.0, carrier_freq_hz=RADAR_BANDS["S-Band (3.000 GHz)"])
+    assert v_neg < 0.0
+    assert dir_neg == "Receding"
+
+    _, _, dir_stat = doppler_to_velocity(4.0, carrier_freq_hz=RADAR_BANDS["K-Band (24.000 GHz)"])
+    assert dir_stat == "Stationary/Clutter"
+
+
+def test_parameter_estimator_drone_micro_doppler() -> None:
+    from src.parameter_estimator import DEFAULT_CARRIER_FREQ_HZ, estimate_radar_parameters
+
+    cfg = SignalConfig(fs=4096.0, duration=0.5, carrier_freq_hz=DEFAULT_CARRIER_FREQ_HZ)
+    iq = generate_signal(
+        "Drone",
+        snr_db=10.0,
+        config=cfg,
+        rng=np.random.default_rng(SEED),
+        doppler_hz=320.0,
+        rotor_rate_hz=36.0,
+    )
+    tel, _ = estimate_radar_parameters(
+        iq,
+        fs=cfg.fs,
+        carrier_freq_hz=DEFAULT_CARRIER_FREQ_HZ,
+        predicted_class_override="Drone",
+    )
+    assert tel.direction == "Approaching"
+    assert abs(tel.peak_doppler_hz - 320.0) < 25.0
+    assert tel.micro_doppler_spacing_hz is not None
+    assert 15.0 <= tel.micro_doppler_spacing_hz <= 75.0
+    assert tel.estimated_rotor_rpm is not None and tel.estimated_rotor_rpm > 900.0
+    assert tel.observation_window_ms == 500.0
+    assert tel.stft_compute_ms > 0.0
+    assert tel.total_compute_ms >= tel.stft_compute_ms
+
+
+def test_parameter_estimator_sweep_and_barrage() -> None:
+    from src.parameter_estimator import DEFAULT_CARRIER_FREQ_HZ, estimate_radar_parameters
+
+    cfg = SignalConfig(fs=4096.0, duration=0.5, carrier_freq_hz=DEFAULT_CARRIER_FREQ_HZ)
+    sweep_iq = generate_signal(
+        "Sweep/Deception Jamming",
+        snr_db=12.0,
+        config=cfg,
+        rng=np.random.default_rng(SEED),
+        sweep_bw_hz=2400.0,
+        sweep_rate_hz=8.0,
+    )
+    sweep_tel, _ = estimate_radar_parameters(
+        sweep_iq,
+        fs=cfg.fs,
+        carrier_freq_hz=DEFAULT_CARRIER_FREQ_HZ,
+        predicted_class_override="Sweep/Deception Jamming",
+    )
+    assert sweep_tel.sweep_bandwidth_hz is not None
+    assert sweep_tel.sweep_bandwidth_hz > 1000.0
+    assert sweep_tel.sweep_rate_hz_per_s is not None
+    assert sweep_tel.sweep_rate_hz_per_s > 1000.0
+
+    barrage_iq = generate_signal(
+        "Barrage Noise Jamming",
+        snr_db=12.0,
+        config=cfg,
+        rng=np.random.default_rng(SEED),
+        bandwidth_fraction=0.78,
+    )
+    barrage_tel, _ = estimate_radar_parameters(
+        barrage_iq,
+        fs=cfg.fs,
+        carrier_freq_hz=DEFAULT_CARRIER_FREQ_HZ,
+        predicted_class_override="Barrage Noise Jamming",
+    )
+    assert barrage_tel.occupied_bandwidth_hz is not None
+    assert 1500.0 <= barrage_tel.occupied_bandwidth_hz <= cfg.fs
+    assert barrage_tel.mean_psd_db is not None
+    assert np.isfinite(barrage_tel.mean_psd_db)
+
+
+def test_parameter_estimator_onnx_timing(tmp_path: Path) -> None:
+    from src.parameter_estimator import DEFAULT_CARRIER_FREQ_HZ, estimate_radar_parameters
+
+    model = RadarShieldCNN(num_classes=len(CLASS_NAMES))
+    model.eval()
+    onnx_path = tmp_path / "timing_test.onnx"
+    torch.onnx.export(
+        model,
+        torch.randn(1, 1, TARGET_HEIGHT, TARGET_WIDTH),
+        str(onnx_path),
+        input_names=["spectrogram"],
+        output_names=["logits"],
+        opset_version=17,
+        dynamo=False,
+    )
+    sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+
+    cfg = SignalConfig(fs=4096.0, duration=0.5, carrier_freq_hz=DEFAULT_CARRIER_FREQ_HZ)
+    iq = generate_signal("Fast Aircraft", snr_db=10.0, config=cfg, rng=np.random.default_rng(SEED))
+    tel, _ = estimate_radar_parameters(iq, fs=cfg.fs, carrier_freq_hz=DEFAULT_CARRIER_FREQ_HZ, onnx_session=sess)
+
+    assert tel.observation_window_ms == 500.0
+    assert tel.stft_compute_ms > 0.0
+    assert tel.onnx_inference_ms > 0.0
+    assert tel.total_compute_ms >= (tel.stft_compute_ms + tel.onnx_inference_ms) * 0.9
+    assert pytest.approx(sum(tel.probabilities.values()), abs=1e-4) == 1.0
+
